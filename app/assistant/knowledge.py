@@ -4,7 +4,7 @@ import hashlib
 import logging
 from pathlib import Path
 
-from . import config, db, llm
+from . import config, content_policy, db, llm
 
 log = logging.getLogger("assistant.knowledge")
 
@@ -75,6 +75,10 @@ def list_documents(tenant_id: str) -> list[dict]:
     return [{"doc_id": r[0], "title": r[1], "updated_at": r[2].isoformat()} for r in rows]
 
 
+def index_signature(content_sha: str) -> str:
+    return hashlib.sha256(f"{content_sha}:{content_policy.POLICY_VERSION}".encode()).hexdigest()
+
+
 def reindex(tenant_id: str) -> dict:
     """Deixa o índice da empresa igual à base de documentos (ADR-0002), de forma idempotente.
 
@@ -88,18 +92,28 @@ def reindex(tenant_id: str) -> dict:
         indexed = {r[0]: r[1] for r in conn.execute(
             "SELECT DISTINCT doc_id, doc_hash FROM chunks WHERE tenant_id = %s", (tenant_id,)).fetchall()}
 
-    summary = {"indexed": [], "unchanged": [], "removed": []}
+    summary = {"indexed": [], "unchanged": [], "removed": [], "content_policy": []}
     current = {row[0] for row in documents}
     orphans = sorted(set(indexed) - current)
     if orphans:
         with db.connect() as conn:
             conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = ANY(%s)", (tenant_id, orphans))
         summary["removed"] = orphans
-    for doc_id, title, content, doc_hash in documents:
+    for doc_id, title, content, content_sha in documents:
+        # A assinatura do índice inclui a versão da política de conteúdo (ADR-0004): mudar a política
+        # reindexa tudo; documento e política iguais = trechos iguais (idempotente).
+        doc_hash = index_signature(content_sha)
         if indexed.get(doc_id) == doc_hash:
             summary["unchanged"].append(doc_id)
             continue
-        pieces = chunk(title, content)
+        safe_title, title_findings = content_policy.sanitize(title, tenant_id)
+        safe_content, findings = content_policy.sanitize(content, tenant_id)
+        findings = title_findings + findings
+        if findings:
+            log.warning("content_policy tenant=%s doc=%s removidos=%s", tenant_id, doc_id,
+                        [f["reason"] for f in findings])
+            summary["content_policy"].append({"doc_id": doc_id, "removed": findings})
+        pieces = chunk(safe_title.strip() or doc_id, safe_content)
         vectors = llm.embed(pieces) if pieces else []
         with db.connect() as conn:
             conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = %s", (tenant_id, doc_id))
@@ -116,9 +130,13 @@ def reindex(tenant_id: str) -> dict:
 
 
 def seed() -> None:
-    """Carrega a base inicial de cada empresa quando o banco está vazio."""
+    """Carrega a base inicial de cada empresa quando o banco está vazio; com o banco já carregado,
+    confere o índice de cada empresa (idempotente: só reindexa o que mudou, inclusive a política)."""
     with db.connect() as conn:
         if conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] > 0:
+            tenants = [r[0] for r in conn.execute("SELECT DISTINCT tenant_id FROM documents").fetchall()]
+            for tenant_id in tenants:
+                reindex(tenant_id)
             return
     base = Path(config.KNOWLEDGE_BASE_DIR)
     for tenant_dir in sorted(p for p in base.iterdir() if p.is_dir()):

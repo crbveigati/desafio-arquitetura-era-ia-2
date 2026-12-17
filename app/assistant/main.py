@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, content_policy, db, hr, knowledge, llm, retrieval, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
@@ -106,8 +106,18 @@ def ask(body: AskRequest,
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
+        # Terceira barreira (ADR-0004): a saída do modelo não é confiável; o que viola a política
+        # não chega ao colaborador nem ao cache.
+        with tracer.start_as_current_span("guard.output") as s:
+            personal_only = employee is not None and set(cited) == {"colaborador"}
+            blocked = content_policy.check_answer(answer, tenant_id, personal_only)
+            s.set_attribute("app.guard.blocked", blocked is not None)
+            if blocked:
+                s.set_attribute("app.guard.reason", blocked)
+                response = {"answer": content_policy.SAFE_ANSWER, "sources": []}
+
         # Só é gravado o que pode ser reaproveitado por outra pessoa da mesma empresa.
-        storable = not personal and employee is None and "colaborador" not in cited
+        storable = not personal and employee is None and "colaborador" not in cited and not blocked
         with tracer.start_as_current_span("cache.store") as s:
             s.set_attribute("app.cache.stored", storable)
             if storable:

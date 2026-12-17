@@ -3,7 +3,7 @@
 import re
 from datetime import datetime, timedelta, timezone
 
-from . import config
+from . import config, content_policy
 
 BRT = timezone(timedelta(hours=-3))
 
@@ -97,7 +97,10 @@ def build_messages(tenant_id: str, question: str, chunks: list[dict], employee: 
     if employee is not None:
         blocks.append(employee_block(employee, question))
     for c in chunks:
-        blocks.append(f"[source: {c['doc_id']}]\n{c['content']}\n")
+        # Segunda barreira (ADR-0004): o trecho passa de novo pela política ao entrar no contexto,
+        # inclusive o que tenha sido indexado antes da política atual.
+        content, _ = content_policy.sanitize(c["content"], tenant_id)
+        blocks.append(f"[source: {c['doc_id']}]\n{content}\n")
     user = (
         "TASK: answer\n"
         f"QUESTION: {question}\n"

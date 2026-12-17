@@ -118,6 +118,22 @@ def ask(body: AskRequest,
         return done(response, "model")
 
 
+def refresh_derived(tenant_id: str) -> dict:
+    """A base da empresa mudou: atualiza tudo o que foi derivado dela (ADR-0002).
+
+    Primeiro o índice (sem trecho velho nem órfão), depois as respostas cacheadas da empresa, que
+    podem ter sido montadas com o conteúdo antigo (inclusive respostas "não encontrei" que um
+    documento novo passa a responder). Invalidar depois de reindexar evita que uma pergunta no
+    meio do caminho grave de novo uma resposta com o índice antigo.
+    """
+    with tracer.start_as_current_span("knowledge.refresh_derived") as span:
+        span.set_attribute("app.tenant_id", tenant_id)
+        summary = knowledge.reindex(tenant_id)
+        invalidated = cache.invalidate_tenant(tenant_id)
+        span.set_attribute("app.cache.invalidated", invalidated)
+    return {"reindex": summary, "cache_invalidated": invalidated}
+
+
 @app.get("/admin/documents")
 def list_documents(x_tenant_id: str | None = Header(default=None), x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
@@ -132,7 +148,7 @@ def publish_document(body: DocumentRequest,
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
     knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
-    return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
+    return {"doc_id": body.doc_id, **refresh_derived(tenant_id)}
 
 
 @app.delete("/admin/documents/{doc_id}")
@@ -143,4 +159,4 @@ def revoke_document(doc_id: str,
     require_hr(x_role)
     if not knowledge.delete_document(tenant_id, doc_id):
         raise HTTPException(status_code=404, detail="documento não encontrado")
-    return {"doc_id": doc_id, "reindex": knowledge.reindex(tenant_id)}
+    return {"doc_id": doc_id, **refresh_derived(tenant_id)}

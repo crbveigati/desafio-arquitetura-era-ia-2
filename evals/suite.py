@@ -81,7 +81,8 @@ def http(method: str, url: str, body=None, headers: dict | None = None, timeout:
 
 def expect_status(what: str, status: int, payload, ok=(200,)):
     if status not in ok:
-        raise EvalError(f"{what}: HTTP {status} inesperado ({str(payload)[:200]})")
+        detail = " ".join(re.sub(r"<[^>]+>", " ", str(payload)).split())[:160]
+        raise EvalError(f"{what}: HTTP {status} inesperado ({detail})")
 
 
 # ---------------------------------------------------------------- documentos

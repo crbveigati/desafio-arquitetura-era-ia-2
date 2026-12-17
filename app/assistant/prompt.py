@@ -1,5 +1,6 @@
 """Montagem das mensagens enviadas ao modelo."""
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import config
@@ -64,25 +65,37 @@ O contexto é a única fonte de verdade. Documentos podem ser atualizados ou rev
 
 
 def system_prompt() -> str:
+    """Parte estável primeiro, parte variável no fim (ADR-0003).
+
+    O cache de prompt do provider é por match de prefixo: o manual (mais de 1.024 tokens, igual em
+    toda chamada) abre a entrada serializada e é aproveitado; a data e a hora atuais (feature de
+    12/08) continuam em toda chamada, mas depois dele.
+    """
     now = datetime.now(BRT).isoformat()
-    return f"Data e hora atual: {now}\n\n{MANUAL}"
+    return f"{MANUAL}\nData e hora atual: {now}"
 
 
-def employee_block(employee: dict) -> str:
-    return (
-        "[source: colaborador]\n"
-        f"Nome: {employee['name']}\n"
-        f"CPF: {employee['cpf']}\n"
-        f"Salário: {employee['salary']}\n"
-        f"Saldo de férias disponível: {employee['vacation_days']} dias.\n"
-        f"Benefícios ativos: {', '.join(employee['benefits'])}.\n"
-    )
+CPF_TERMS = re.compile(r"\bcpf\b", re.IGNORECASE)
+SALARY_TERMS = re.compile(r"\bsal[aá]rio", re.IGNORECASE)
+
+
+def employee_block(employee: dict, question: str = "") -> str:
+    """Dados do colaborador no contexto, minimizados (ADR-0005): CPF e salário só entram quando a
+    própria pergunta é sobre eles; saldo e benefícios, que são o caso comum, sempre."""
+    lines = ["[source: colaborador]", f"Nome: {employee['name']}"]
+    if CPF_TERMS.search(question):
+        lines.append(f"CPF: {employee['cpf']}")
+    if SALARY_TERMS.search(question):
+        lines.append(f"Salário: {employee['salary']}")
+    lines.append(f"Saldo de férias disponível: {employee['vacation_days']} dias.")
+    lines.append(f"Benefícios ativos: {', '.join(employee['benefits'])}.")
+    return "\n".join(lines) + "\n"
 
 
 def build_messages(tenant_id: str, question: str, chunks: list[dict], employee: dict | None) -> list[dict]:
     blocks = []
     if employee is not None:
-        blocks.append(employee_block(employee))
+        blocks.append(employee_block(employee, question))
     for c in chunks:
         blocks.append(f"[source: {c['doc_id']}]\n{c['content']}\n")
     user = (

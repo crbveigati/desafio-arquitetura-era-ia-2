@@ -287,7 +287,8 @@ class Runner:
                 raise EvalFail(f"nenhum span de consulta ao cache no trace (spans: {names})")
             if not any("retriev" in n or "search" in n for n in names):
                 raise EvalFail(f"nenhum span de busca de trechos no trace (spans: {names})")
-            llm = [t for _, t in tags_by_span if "gen_ai.request.model" in t]
+            llm = [t for _, t in tags_by_span if "gen_ai.request.model" in t
+                   and t.get("gen_ai.operation.name", "chat") == "chat"]
             if not llm:
                 raise EvalFail(f"nenhum span de chamada ao modelo com gen_ai.request.model (spans: {names})")
             for attr in ("gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",

@@ -60,6 +60,11 @@ def ask(body: AskRequest,
         span.set_attribute("app.employee_id", x_employee_id or "")
         telemetry.capture(span, "app.question", question)
 
+        # Política do cache (ADR-0001): pergunta sobre a situação do próprio colaborador não é
+        # reaproveitável (depende de quem pergunta e de um dado que muda no hr-fake).
+        personal = bool(x_employee_id) and hr.is_personal(question)
+        span.set_attribute("app.personal_question", personal)
+
         def done(response: dict, origin: str) -> dict:
             span.set_attribute("app.origin", origin)
             span.set_attribute("app.sources", [s["document_id"] for s in response.get("sources", [])])
@@ -67,14 +72,16 @@ def ask(body: AskRequest,
             return {**response, "origin": origin}
 
         with tracer.start_as_current_span("cache.exact.lookup") as s:
-            cached = cache.get_exact(question)
+            s.set_attribute("app.cache.skipped", personal)
+            cached = None if personal else cache.get_exact(tenant_id, question)
             s.set_attribute("app.cache.hit", cached is not None)
         if cached is not None:
             return done(cached, "exact_cache")
 
         embedding = llm.embed([question])[0]
         with tracer.start_as_current_span("cache.semantic.lookup") as s:
-            semantic = cache.get_semantic(embedding)
+            s.set_attribute("app.cache.skipped", personal)
+            semantic = None if personal else cache.get_semantic(tenant_id, embedding)
             s.set_attribute("app.cache.hit", semantic is not None)
             if semantic is not None:
                 s.set_attribute("app.cache.similarity", semantic[1])
@@ -82,7 +89,7 @@ def ask(body: AskRequest,
             return done(semantic[0], "semantic_cache")
 
         employee = None
-        if x_employee_id and hr.is_personal(question):
+        if personal:
             with tracer.start_as_current_span("hr.get_employee") as s:
                 employee = hr.get_employee(tenant_id, x_employee_id)
                 s.set_attribute("app.hr.found", employee is not None)
@@ -99,9 +106,13 @@ def ask(body: AskRequest,
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        with tracer.start_as_current_span("cache.store"):
-            cache.put_exact(question, response)
-            cache.put_semantic(question, embedding, response)
+        # Só é gravado o que pode ser reaproveitado por outra pessoa da mesma empresa.
+        storable = not personal and employee is None and "colaborador" not in cited
+        with tracer.start_as_current_span("cache.store") as s:
+            s.set_attribute("app.cache.stored", storable)
+            if storable:
+                cache.put_exact(tenant_id, question, response)
+                cache.put_semantic(tenant_id, question, embedding, response)
 
         span.set_attribute("app.total_tokens", usage.get("total_tokens", 0))
         return done(response, "model")
